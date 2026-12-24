@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Supermarket Locator · Stage 3</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; display: grid; grid-template-columns: 360px 1fr; height: 100vh; }
+    aside { padding: 16px; overflow-y: auto; border-right: 1px solid #ddd; display: flex; flex-direction: column; gap: 12px; }
+    input, button { padding: 10px; font-size: 14px; border-radius: 6px; border: 1px solid #ccc; width: 100%; box-sizing: border-box; }
+    button { background: #14532d; color: #fff; border: none; cursor: pointer; font-weight: 600; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
+    #suggestions { border: 1px solid #ddd; border-radius: 6px; overflow: hidden; }
+    .sug-item { padding: 8px 10px; cursor: pointer; border-bottom: 1px solid #eee; font-size: 13px; }
+    .sug-item:hover { background: #f3f4f6; }
+    .card { padding: 10px; border-radius: 8px; background: #f8fafc; border: 1px solid #e2e8f0; font-size: 13px; }
+    .ok { color: #166534; font-weight: 600; }
+    .bad { color: #991b1b; font-weight: 600; }
+    #map { height: 100%; width: 100%; }
+  </style>
+</head>
+<body>
+  <aside>
+    <h2 style="margin:0">Delivery Locator</h2>
+    <input id="search" type="text" placeholder="Search address (min 3 chars)..." autocomplete="off" />
+    <div id="suggestions"></div>
+    <div id="status" class="card">Search an address or click anywhere on the map to check delivery range.</div>
+    <button id="saveBtn" disabled>Save Delivery Address</button>
+    <div id="saveResult" class="card" style="display:none"></div>
+  </aside>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const map = L.map("map").setView([22.3072, 73.1812], 12);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "© OpenStreetMap" }).addTo(map);
+
+    let csrfToken = "";
+    let customerMarker = null;
+    let selectedLocation = null;
+    let currentIdempotencyKey = crypto.randomUUID();
+    let debounceTimer = null;
+
+    async function init() {
+      const csrfRes = await fetch("/api/csrf-token");
+      csrfToken = (await csrfRes.json()).csrfToken;
+
+      const brRes = await fetch("/api/branches");
+      const { branches } = await brRes.json();
+      branches.forEach((b) => {
+        L.marker([b.lat, b.lng]).addTo(map).bindPopup(`<b>${b.name}</b><br/>Radius: ${b.radiusKm} km<br/>Active: ${b.isActive}`);
+        if (b.isActive) {
+          L.circle([b.lat, b.lng], { radius: b.radiusKm * 1000, color: "#15803d", fillOpacity: 0.08 }).addTo(map);
+        }
+      });
+    }
+
+    async function selectPoint(lat, lng, label) {
+      selectedLocation = { lat, lng, label };
+      currentIdempotencyKey = crypto.randomUUID(); // new key for new address choice
+      if (customerMarker) customerMarker.remove();
+      customerMarker = L.marker([lat, lng], { draggable: true }).addTo(map).bindPopup(label).openPopup();
+      customerMarker.on("dragend", (e) => {
+        const p = e.target.getLatLng();
+        selectPoint(p.lat, p.lng, `Pinned (${p.lat.toFixed(4)}, ${p.lng.toFixed(4)})`);
+      });
+      map.setView([lat, lng], 13);
+
+      const res = await fetch(`/api/location/check-delivery?lat=${lat}&lng=${lng}`);
+      const data = await res.json();
+      const statusEl = document.getElementById("status");
+      if (data.eligible) {
+        statusEl.innerHTML = `<div class="ok">IN_RANGE</div>Nearest: <b>${data.nearest.name}</b> (${data.nearest.distanceKm} km / ${data.nearest.radiusKm} km limit)`;
+      } else {
+        statusEl.innerHTML = `<div class="bad">OUT_OF_RANGE</div>Nearest: <b>${data.nearest.name}</b> (${data.nearest.distanceKm} km — ${data.nearest.overByKm} km over limit)`;
+      }
+      document.getElementById("saveBtn").disabled = false;
+    }
+
+    map.on("click", (e) => {
+      selectPoint(e.latlng.lat, e.latlng.lng, `Pinned (${e.latlng.lat.toFixed(4)}, ${e.latlng.lng.toFixed(4)})`);
+    });
+
+    document.getElementById("search").addEventListener("input", (e) => {
+      clearTimeout(debounceTimer);
+      const q = e.target.value.trim();
+      const box = document.getElementById("suggestions");
+      if (q.length < 3) { box.innerHTML = ""; return; }
+
+      debounceTimer = setTimeout(async () => {
+        const res = await fetch(`/api/location/autocomplete?q=${encodeURIComponent(q)}`);
+        const data = await res.json();
+        if (!res.ok) {
+          box.innerHTML = `<div class="sug-item bad">${data.message}</div>`;
+          return;
+        }
+        box.innerHTML = "";
+        data.results.forEach((item) => {
+          const div = document.createElement("div");
+          div.className = "sug-item";
+          div.textContent = item.label;
+          div.onclick = () => {
+            box.innerHTML = "";
+            document.getElementById("search").value = item.label;
+            selectPoint(item.lat, item.lng, item.label);
+          };
+          box.appendChild(div);
+        });
+      }, 300);
+    });
+
+    document.getElementById("saveBtn").addEventListener("click", async () => {
+      if (!selectedLocation) return;
+      const btn = document.getElementById("saveBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/location/save-address", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRF-Token": csrfToken,
+            "Idempotency-Key": currentIdempotencyKey
+          },
+          body: JSON.stringify(selectedLocation)
+        });
+        const data = await res.json();
+        const replay = res.headers.get("X-Idempotent-Replay") === "true";
+        const out = document.getElementById("saveResult");
+        out.style.display = "block";
+        out.innerHTML = res.ok
+          ? `<div class="ok">Saved!</div>ID: ${data.saved.id}<br/>Replay: ${replay}<br/>Total saved: ${data.totalSaved}`
+          : `<div class="bad">Error ${res.status}</div>${data.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    init();
+  </script>
+</body>
+</html>
